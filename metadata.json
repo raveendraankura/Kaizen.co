@@ -1,0 +1,10 @@
+{
+  "name": "Kaizen.co",
+  "description": "Generate accurate transcriptions with speaker diarization and timestamps from audio recordings or files.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
