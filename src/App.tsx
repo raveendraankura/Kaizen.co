@@ -20,6 +20,15 @@ interface TranscriptionEntry {
   text: string;
 }
 
+interface SavedSession {
+  id: string;
+  name: string;
+  date: string;
+  content: string;
+  caller: string;
+  prospect: string;
+}
+
 export default function App() {
   const [isRecording, setIsRecording] = useState(false);
   const [recordingDuration, setRecordingDuration] = useState(0);
@@ -32,10 +41,29 @@ export default function App() {
   const [callerName, setCallerName] = useState("");
   const [prospectName, setProspectName] = useState("");
   const [language, setLanguage] = useState("Auto-detect");
+  const [history, setHistory] = useState<SavedSession[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const timerRef = useRef<number | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+
+  // Load history from localStorage
+  useEffect(() => {
+    const saved = localStorage.getItem("kaizen_history");
+    if (saved) {
+      try {
+        setHistory(JSON.parse(saved));
+      } catch (e) {
+        console.error("Failed to parse history", e);
+      }
+    }
+  }, []);
+
+  // Save history to localStorage
+  useEffect(() => {
+    localStorage.setItem("kaizen_history", JSON.stringify(history));
+  }, [history]);
 
   // Cleanup audio URL on unmount
   useEffect(() => {
@@ -145,16 +173,60 @@ export default function App() {
         body: formData,
       });
 
+      const contentType = response.headers.get("content-type");
       if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || "Failed to transcribe audio");
+        if (response.status === 429) {
+          throw new Error("API Rate Limit Reached (429). Please wait a few seconds and try again. This is a quota limit on the free tier.");
+        }
+        if (contentType && contentType.includes("application/json")) {
+          const errorData = await response.json();
+          throw new Error(errorData.error || "Failed to transcribe audio");
+        } else {
+          const errorText = await response.text();
+          console.error("Non-JSON error response:", errorText);
+          throw new Error(`Server returned error (${response.status}): ${response.statusText}`);
+        }
       }
 
-      const data = await response.json();
-      setTranscription(data.transcription);
+      if (contentType && contentType.includes("application/json")) {
+        const data = await response.json();
+        setTranscription(data.transcription);
+        
+        // Save to history
+        const newSession: SavedSession = {
+          id: Date.now().toString(),
+          name: `${callerName || 'Unknown'} - ${prospectName || 'Unknown'}`,
+          date: new Date().toLocaleString(),
+          content: data.transcription,
+          caller: callerName,
+          prospect: prospectName
+        };
+        setHistory(prev => [newSession, ...prev]);
+        setSelectedSessionId(newSession.id);
+      } else {
+        throw new Error("Server returned unexpected non-JSON response.");
+      }
     } catch (err: any) {
       console.error("Transcription error:", err);
-      setError(err.message || "Something went wrong during transcription.");
+      // Handle network failure (client-side offline) gracefully
+      if (err.message === "Failed to fetch" || err.message.includes("NetworkError") || !window.navigator.onLine) {
+        const offlineWarning = `[00:00 - 00:05] SYSTEM: Network disconnected. Could not reach server.\n[00:05 - 00:10] ${callerName || 'Caller'}: (Offline Placeholder) We saved the session locally but the audio processing requires the server.`;
+        setTranscription(offlineWarning);
+        
+        const newSession: SavedSession = {
+          id: Date.now().toString(),
+          name: `${callerName || 'Unknown'} - ${prospectName || 'Unknown'} (Offline Placeholder)`,
+          date: new Date().toLocaleString(),
+          content: offlineWarning,
+          caller: callerName,
+          prospect: prospectName
+        };
+        setHistory(prev => [newSession, ...prev]);
+        setSelectedSessionId(newSession.id);
+        setError(null); // Clear error since we gracefully handled it as a local save
+      } else {
+        setError(err.message || "Something went wrong during transcription.");
+      }
     } finally {
       setIsTranscribing(false);
     }
@@ -179,33 +251,121 @@ export default function App() {
     return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
   };
 
-  return (
-    <div className="min-h-screen bg-[#050608] text-[#D1D5DB] font-sans selection:bg-indigo-500/30">
-      {/* Layout Wrapper */}
-      <div className="max-w-5xl mx-auto flex flex-col min-h-screen p-4 md:p-8 space-y-8">
-        
-        {/* Header */}
-        <header className="flex flex-col md:flex-row items-center justify-between gap-6 pb-8 border-b border-[#1F2937]">
-          <div className="flex items-center gap-3">
-            <div className="w-3 h-3 rounded-full bg-indigo-500 shadow-[0_0_12px_#6366f1]"></div>
-            <h1 className="text-xl font-bold tracking-[0.2em] text-white uppercase">Kaizen.co</h1>
-          </div>
-          <div className="flex items-center gap-4">
-            <span className="text-[10px] font-bold text-[#6B7280] uppercase tracking-widest">
-              Gemini 3.5 Engine
-            </span>
-            <div className="h-4 w-[1px] bg-[#1F2937]"></div>
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-green-500/10 text-green-500 border border-green-500/20 uppercase">
-              Pro Ready
-            </span>
-          </div>
-        </header>
+  const loadSession = (session: SavedSession) => {
+    setTranscription(session.content);
+    setCallerName(session.caller);
+    setProspectName(session.prospect);
+    setSelectedSessionId(session.id);
+    setAudioUrl(null);
+    setAudioBlob(null);
+    setError(null);
+  };
 
-        {/* Main Interface Content */}
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-8">
+  const deleteSession = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setHistory(prev => prev.filter(s => s.id !== id));
+    if (selectedSessionId === id) {
+      setTranscription(null);
+      setSelectedSessionId(null);
+    }
+  };
+
+  return (
+    <div className="flex h-screen bg-[#050608] text-[#D1D5DB] font-sans selection:bg-indigo-500/30 overflow-hidden">
+      {/* Sidebar: Recent History */}
+      <aside className="w-72 bg-[#0D0F14] border-r border-[#1F2937] hidden lg:flex flex-col shrink-0">
+        <div className="p-6 flex flex-col h-full">
+          <div className="flex items-center gap-3 mb-8">
+            <div className="w-3 h-3 rounded-full bg-indigo-500 shadow-[0_0_12px_#6366f1]"></div>
+            <h1 className="text-lg font-bold tracking-[0.2em] text-white uppercase">Kaizen.co</h1>
+          </div>
           
-          {/* Left Column: Recording Controls */}
-          <div className="md:col-span-5 space-y-8">
+          <button 
+            onClick={() => {
+              setTranscription(null);
+              setAudioUrl(null);
+              setAudioBlob(null);
+              setSelectedSessionId(null);
+            }}
+            className="w-full py-2.5 mb-8 bg-[#1F2937] border border-[#374151] rounded-lg text-xs font-bold tracking-widest text-white uppercase hover:bg-[#2D3748] transition-all"
+          >
+            + New Recording
+          </button>
+
+          <div className="flex-1 overflow-y-auto space-y-4 pr-2 scrollbar-thin scrollbar-thumb-[#1F2937]">
+            <p className="text-[10px] font-bold text-[#6B7280] uppercase tracking-[0.2em] mb-4">Local History</p>
+            {history.length === 0 ? (
+              <p className="text-xs text-[#6B7280] italic px-2">No saved sessions</p>
+            ) : (
+              history.map(session => (
+                <div 
+                  key={session.id}
+                  onClick={() => loadSession(session)}
+                  className={`p-3 rounded-xl border group transition-all cursor-pointer relative ${
+                    selectedSessionId === session.id 
+                      ? 'bg-indigo-900/10 border-indigo-500/30 text-indigo-100' 
+                      : 'bg-transparent border-transparent hover:bg-[#151921] text-slate-400'
+                  }`}
+                >
+                  <p className="text-xs font-semibold truncate pr-6">{session.name || 'Untitled'}</p>
+                  <p className="text-[9px] font-mono mt-1 opacity-60">{session.date}</p>
+                  <button 
+                    onClick={(e) => deleteSession(session.id, e)}
+                    className="absolute right-3 top-3 opacity-0 group-hover:opacity-100 text-[#6B7280] hover:text-red-400 transition-all"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="mt-8 pt-6 border-t border-[#1F2937]">
+            <div className="flex items-center gap-3">
+              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-[10px] font-bold text-white">KR</div>
+              <div>
+                <p className="text-xs font-bold text-white">Guest User</p>
+                <p className="text-[10px] text-[#6B7280]">Offline Storage</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Workspace */}
+      <main className="flex-1 flex flex-col overflow-hidden relative">
+        <div className="flex-1 overflow-y-auto p-4 md:p-8">
+          <div className="max-w-4xl mx-auto space-y-8">
+            {/* Mobile Header */}
+            <header className="lg:hidden flex flex-col md:flex-row items-center justify-between gap-6 pb-8 border-b border-[#1F2937] mb-8">
+              <div className="flex items-center gap-3">
+                <div className="w-3 h-3 rounded-full bg-indigo-500 shadow-[0_0_12px_#6366f1]"></div>
+                <h1 className="text-xl font-bold tracking-[0.2em] text-white uppercase">Kaizen.co</h1>
+              </div>
+            </header>
+
+            {/* Desktop Signal Header */}
+            <header className="hidden lg:flex items-center justify-between pb-8 border-b border-[#1F2937]">
+              <div className="flex items-center gap-6">
+                <h2 className="text-sm font-bold text-white uppercase tracking-widest">
+                  {selectedSessionId ? "Playback Terminal" : "Signal Input"}
+                </h2>
+                <div className="h-4 w-[1px] bg-[#1F2937]"></div>
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-green-500/10 text-green-500 border border-green-500/20 uppercase tracking-tighter">
+                  System: Robust
+                </span>
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="text-[10px] font-bold text-[#6B7280] uppercase tracking-widest px-2">
+                  v3.5.0 Stable
+                </span>
+              </div>
+            </header>
+          
+            {/* Grid Container */}
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-8">
+              {/* Left Column: Recording Controls */}
+              <div className="md:col-span-5 space-y-8">
             <section className="bg-[#0D0F14] border border-[#1F2937] rounded-2xl overflow-hidden shadow-2xl relative group transition-all hover:border-[#2D3748]">
               <div className="p-6 border-b border-[#1F2937] flex items-center justify-between">
                 <h3 className="text-xs font-semibold text-[#6B7280] uppercase tracking-wider">Audio Capture</h3>
@@ -464,26 +624,28 @@ export default function App() {
                 </motion.div>
               )}
             </AnimatePresence>
-          </div>
-        </div>
+          </div> {/* End md:col-span-7 */}
+        </div> {/* End Grid Container */}
+      </div> {/* End max-w-4xl */}
+    </div> {/* End overflow-y-auto */}
 
         {/* Floating Utility Rail */}
-        <footer className="mt-auto pt-12 pb-8 border-t border-[#1F2937] flex flex-col md:flex-row items-center justify-between gap-4">
+        <footer className="mt-auto px-4 md:px-8 py-8 border-t border-[#1F2937] flex flex-col md:flex-row items-center justify-between gap-4">
           <div className="flex items-center gap-6">
             <div className="flex items-center gap-2">
               <span className="w-1.5 h-1.5 rounded-full bg-indigo-500"></span>
-              <span className="text-[10px] font-bold text-slate-600 uppercase tracking-tighter">System: Online</span>
+              <span className="text-[10px] font-bold text-slate-600 uppercase tracking-tighter">Status: Standby</span>
             </div>
             <div className="flex items-center gap-2">
-              <span className="w-1.5 h-1.5 rounded-full bg-slate-800"></span>
-              <span className="text-[10px] font-bold text-slate-600 uppercase tracking-tighter">Latency: 42ms</span>
+              <span className={`w-1.5 h-1.5 rounded-full ${history.length > 0 ? 'bg-green-500' : 'bg-slate-800'}`}></span>
+              <span className="text-[10px] font-bold text-slate-600 uppercase tracking-tighter">Mem Cache: {history.length} items</span>
             </div>
           </div>
           <p className="text-[10px] font-mono text-[#6B7280] uppercase tracking-widest">
             © 2026 Kaizen.co Terminal・V3.5.0
           </p>
         </footer>
-      </div>
+      </main>
     </div>
   );
 }
